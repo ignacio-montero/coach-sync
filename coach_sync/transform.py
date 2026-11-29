@@ -20,7 +20,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from . import MISSING_PREFIX, campaign
+from . import MISSING_PREFIX, SOURCE_PREFIX, campaign
 from .clock import today as london_today
 
 
@@ -821,6 +821,43 @@ def staleness_days(weekly: List[dict], today: Optional[date] = None) -> Optional
     if not dated:
         return None
     return (today - date.fromisoformat(max(dated))).days
+
+
+# (label, daily column) — each a different physical device / sync path, so each
+# can go quiet independently: the VeSync scale syncs via the phone, the watch
+# via the Fitbit app, Hevy via its own API.
+_DAILY_SOURCES = (
+    ("scale (weight)", "weight_kg"),
+    ("watch (sleep)", "sleep_hours"),
+    ("watch (resting HR)", "resting_hr"),
+)
+
+
+def source_freshness(daily: List[dict], sessions: List[dict], gym: List[dict],
+                     today: Optional[date] = None) -> List[str]:
+    """One line per source: the last date it delivered anything, and how long ago.
+
+    `staleness_days` answers "is the data old?"; this answers "WHICH source
+    stopped?" — the difference between a dead OAuth token (every source stops
+    the same day) and a watch left uncharged on a trip (only the watch stops).
+    Dates only, never values: these lines go into a Telegram alert.
+    """
+    today = today or london_today()
+
+    def line(label: str, dates: Iterable[str]) -> str:
+        dates = [d for d in dates if d]
+        if not dates:
+            return "{}{:20s} no data in the campaign window".format(SOURCE_PREFIX, label)
+        newest = max(dates)
+        age = (today - date.fromisoformat(newest)).days
+        return "{}{:20s} last {} ({} day{} ago)".format(
+            SOURCE_PREFIX, label, newest, age, "" if age == 1 else "s")
+
+    out = [line(label, (r["date"] for r in daily if r.get(column) not in ("", None)))
+           for label, column in _DAILY_SOURCES]
+    out.append(line("watch/phone sessions", (s["date"] for s in sessions)))
+    out.append(line("hevy (lifts)", (g["date"] for g in gym)))
+    return out
 
 
 def write_csv(path: Path, columns: List[str], rows: List[dict],

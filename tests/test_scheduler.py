@@ -349,7 +349,7 @@ def _run_cycle_with(monkeypatch, fetch_code, tmp_path):
 
     monkeypatch.setattr(scheduler, "run_step", fake_run_step)
     monkeypatch.setattr(scheduler, "alert",
-                        lambda message, tail, key: alerts.append(key))
+                        lambda message, tail, key, **kw: alerts.append(key))
     monkeypatch.setattr(scheduler, "write_heartbeat", lambda **kw: None)
     monkeypatch.setattr(scheduler, "prune_raw", lambda keep: None)
     code = scheduler.run_cycle()
@@ -430,3 +430,85 @@ def test_a_build_refusal_alert_includes_the_missing_rows(monkeypatch):
     monkeypatch.setattr(scheduler, "write_heartbeat", lambda **kw: None)
     assert scheduler.run_cycle() == 2
     assert "missing: 2026-09-25 02:42 CARDIO_WORKOUT" in messages[0]
+
+
+# --------------------------- a stale alert says WHICH source went quiet
+
+STALE_TAIL = "\n".join([
+    "    weight 7d mean : 90.12 kg  (target 88.8, delta 1.32)",
+    "!! STALE DATA — newest record is 6 days old (2026-11-23).",
+    "  source: scale (weight)       last 2026-11-21 (8 days ago)",
+    "  source: watch (sleep)        last 2026-11-20 (9 days ago)",
+    "  source: hevy (lifts)         last 2026-11-23 (6 days ago)",
+])
+
+
+def test_stale_details_carries_source_dates_and_nothing_else():
+    details = scheduler.stale_details(STALE_TAIL)
+    assert "watch (sleep)        last 2026-11-20" in details
+    assert "scale (weight)" in details and "hevy (lifts)" in details
+    assert "90.12" not in details and "88.8" not in details
+
+
+def test_stale_meaning_no_longer_blames_credentials():
+    """build only runs after a SUCCESSFUL fetch, so a stale build is never a
+    dead token from the scheduler's point of view. The 26-29 Nov alerts said it
+    was, and the real cause (a watch that stopped syncing) went unnamed."""
+    text = scheduler.EXIT_MEANING[4]
+    assert "OAuth" not in text and "token" not in text
+    assert "SUCCEEDED" in text
+
+
+def _run_stale_cycle(monkeypatch, tail):
+    sent = []
+
+    def fake_run_step(args, timeout_s):
+        return (0, "") if args[0] == "fetch" else (4, tail)
+
+    monkeypatch.setattr(scheduler, "run_step", fake_run_step)
+    monkeypatch.setattr(scheduler, "write_heartbeat", lambda **kw: None)
+    monkeypatch.setattr(scheduler.notify, "send",
+                        lambda text, key=None, cooldown_s=0: sent.append(
+                            (text, key, cooldown_s)))
+    code = scheduler.run_cycle()
+    return code, sent
+
+
+def test_a_stale_build_alerts_with_sources_and_a_long_cooldown(monkeypatch):
+    monkeypatch.delenv("STALE_REMIND_HOURS", raising=False)
+    code, sent = _run_stale_cycle(monkeypatch, STALE_TAIL)
+    assert code == 4
+    (text, key, cooldown), = sent
+    assert "watch (sleep)" in text
+    assert cooldown == 3600 * scheduler.STALE_REMIND_HOURS_DEFAULT
+    assert key.startswith("build-4|")
+
+
+def test_the_stale_key_changes_when_a_source_moves(monkeypatch):
+    """Same quiet sources -> same key -> suppressed by notify's cooldown.
+    A source delivering again (or another stopping) -> new key -> announced."""
+    _, first = _run_stale_cycle(monkeypatch, STALE_TAIL)
+    moved = STALE_TAIL.replace("hevy (lifts)         last 2026-11-23 (6 days ago)",
+                               "hevy (lifts)         last 2026-11-29 (0 days ago)")
+    _, second = _run_stale_cycle(monkeypatch, moved)
+    _, again = _run_stale_cycle(monkeypatch, STALE_TAIL)
+    assert first[0][1] == again[0][1]
+    assert first[0][1] != second[0][1]
+
+
+def test_notify_suppresses_a_repeat_inside_the_stale_cooldown(monkeypatch):
+    """The cooldown the scheduler passes is the one notify enforces."""
+    from coach_sync import notify
+    posts = []
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "c")
+    monkeypatch.setattr(notify, "_last_sent", {})
+
+    class Ok:
+        status_code = 200
+        text = ""
+
+    monkeypatch.setattr(notify.httpx, "post", lambda *a, **k: posts.append(1) or Ok())
+    assert notify.send("x", key="build-4|same", cooldown_s=48 * 3600)
+    assert not notify.send("x", key="build-4|same", cooldown_s=48 * 3600)
+    assert len(posts) == 1

@@ -312,3 +312,38 @@ def test_staleness_is_none_when_nothing_is_dated():
 def test_staleness_uses_the_newest_row_not_the_last_one():
     weekly = [{"data_through": "2026-08-30"}, {"data_through": "2026-08-24"}]
     assert transform.staleness_days(weekly, today=date(2026, 8, 30)) == 0
+
+
+# ------------------------------------------------------- source freshness
+
+def test_source_freshness_names_the_source_that_went_quiet():
+    """The 26-29 Nov case: scale and watch stopped before a trip, Hevy kept
+    going. Overall staleness alone could not tell that from a dead token."""
+    daily = [
+        {"date": "2026-11-20", "weight_kg": 90.4, "sleep_hours": 6.3, "resting_hr": 50},
+        {"date": "2026-11-21", "weight_kg": 90.2, "sleep_hours": "", "resting_hr": ""},
+    ]
+    sessions = [{"date": "2026-11-19"}]
+    gym = [{"date": "2026-11-23"}]
+    lines = transform.source_freshness(daily, sessions, gym, today=date(2026, 11, 29))
+    text = "\n".join(lines)
+    assert "scale (weight)" in text and "last 2026-11-21 (8 days ago)" in text
+    assert "watch (sleep)        last 2026-11-20 (9 days ago)" in text
+    assert "hevy (lifts)         last 2026-11-23 (6 days ago)" in text
+    # identities and dates only — never a value
+    assert "90.2" not in text and "6.3" not in text
+
+
+def test_source_freshness_says_so_when_a_source_never_delivered():
+    lines = transform.source_freshness([], [], [], today=date(2026, 11, 29))
+    assert all("no data in the campaign window" in line for line in lines)
+
+
+def test_source_freshness_lines_use_the_shared_prefix():
+    """The scheduler picks these out of build's output by prefix — the same
+    cross-process contract as MISSING_PREFIX."""
+    from coach_sync import SOURCE_PREFIX
+    lines = transform.source_freshness([], [], [{"date": "2026-11-28"}],
+                                       today=date(2026, 11, 29))
+    assert all(line.startswith(SOURCE_PREFIX) for line in lines)
+    assert "(1 day ago)" in lines[-1]

@@ -52,7 +52,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from . import MISSING_PREFIX, PARTIAL_FETCH, notify
+from . import MISSING_PREFIX, PARTIAL_FETCH, SOURCE_PREFIX, notify
 from .clock import CAMPAIGN_TZ, assert_local_timezone, now
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -84,10 +84,22 @@ EXIT_MEANING = {
     3: ("NOTHING PARSED — no dated records at all. Either every raw file is "
         "missing, or the API response shape changed and the parser no longer "
         "matches it. Run `inspect` against the raw JSON."),
-    4: ("STALE DATA — the newest record is more than 2 days old. The CSVs were "
-        "written but they describe the past. Almost always an expired Google "
-        "OAuth refresh token: that failure takes out the Hevy fetch too."),
+    # `build` only runs after `fetch` SUCCEEDED (a failed fetch returns before
+    # it — see run_cycle), so from the scheduler exit 4 can never mean a dead
+    # token: that is the FETCH FAILED alert. Until 0.3.6 this text blamed OAuth
+    # anyway, which sent the 26-29 Nov alerts chasing the wrong thing — the
+    # watch had simply stopped syncing over a trip.
+    4: ("STALE DATA — the fetch SUCCEEDED (credentials are fine), but the "
+        "newest record is more than 2 days old: the sources have nothing newer. "
+        "Usually a device that has not synced — weigh in, open the Fitbit app "
+        "so the watch syncs — or simply time away. The dates below say which "
+        "source went quiet. Clears itself on the first run with fresh data."),
 }
+
+# A stale episode is re-announced at most this often while nothing changes. It
+# is not urgent the way a dead token is — it needs a person to pick up a device —
+# and two identical pings a day for a week is how an alert channel gets muted.
+STALE_REMIND_HOURS_DEFAULT = 48
 
 RAW_NAME = re.compile(r"^(?P<prefix>.+)_\d{8}T\d{6}Z\.json$")
 
@@ -338,11 +350,21 @@ def run_cycle() -> int:
         return code
 
     code, tail = run_step(["build"], timeout_s=_env_int("BUILD_TIMEOUT_S", 300))
-    if code != 0:
+    if code == 4:
+        details = stale_details(tail)
+        # Keyed on WHAT is stale, so the same quiet watch is announced once per
+        # STALE_REMIND_HOURS, but any source moving (or a new one stopping)
+        # changes the key and is announced straight away.
+        alert("BUILD exited 4.\n\n{}{}".format(EXIT_MEANING[4], details),
+              tail, key="build-4|" + details.strip(),
+              cooldown_s=3600 * _env_int("STALE_REMIND_HOURS",
+                                         STALE_REMIND_HOURS_DEFAULT))
+    elif code != 0:
         alert("BUILD exited {}.\n\n{}{}".format(
             code, EXIT_MEANING.get(code, "Unrecognised exit code — see logs."),
             shrink_details(tail) if code == 2 else ""),
             tail, key="build-{}".format(code))
+    if code != 0:
         write_heartbeat(last_exit_code=code, last_stage="build",
                         finished_at=now().isoformat())
         return code
@@ -372,7 +394,19 @@ def shrink_details(tail: str) -> str:
     return "\n\n" + "\n".join(picked) if picked else ""
 
 
-def alert(message: str, tail: str, key: str) -> None:
+def stale_details(tail: str) -> str:
+    """The per-source 'last delivered' lines from build's stale banner.
+
+    Dates and source names only — the same contract as shrink_details: safe to
+    send whether or not ALERT_INCLUDE_OUTPUT is on.
+    """
+    picked = [line.strip() for line in tail.splitlines()
+              if line.startswith(SOURCE_PREFIX)]
+    return "\n\nLast delivery per source:\n" + "\n".join(picked) if picked else ""
+
+
+def alert(message: str, tail: str, key: str,
+          cooldown_s: int = notify.DEFAULT_COOLDOWN_S) -> None:
     log("!! " + message.replace("\n", " "))
     text = "⚠️ coach-sync\n\n" + message
     if _env_bool("ALERT_INCLUDE_OUTPUT"):
@@ -381,7 +415,7 @@ def alert(message: str, tail: str, key: str) -> None:
         text += "\n\n--- last lines ---\n" + tail[-1500:]
     else:
         text += "\n\nFull log on the box: docker logs --tail 50 coach-sync"
-    notify.send(text, key=key)
+    notify.send(text, key=key, cooldown_s=cooldown_s)
 
 
 # ------------------------------------------------------------------ schedule

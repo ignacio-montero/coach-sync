@@ -258,10 +258,12 @@ def cmd_build(args):
         print("\n" + "=" * 60)
         print("!! STALE DATA — newest record is {} days old ({}).".format(
             stale_days, data_through))
-        print("   The CSVs were written, but they describe the past. This")
-        print("   almost always means `fetch` failed and `build` ran against")
-        print("   old raw files. Check credentials first: an OAuth refresh")
-        print("   token that has expired takes out the Hevy fetch too.")
+        print("   The CSVs were written, but they describe the past.")
+        print("   If `fetch` just succeeded, the SOURCES have nothing newer —")
+        print("   a device that has not synced. If you ran `build` on its own,")
+        print("   run `fetch` first. Last delivery per source:")
+        for line in transform.source_freshness(daily, sessions, gym):
+            print(line)
         print("=" * 60)
         return 4
 
